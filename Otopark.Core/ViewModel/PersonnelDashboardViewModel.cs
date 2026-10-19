@@ -1728,19 +1728,6 @@ public partial class PersonnelDashboardViewModel : ObservableObject
                 }
             }
 
-            // YANLIS OKUMA KORUMASI (09.10.2026): kayitli ama acik girisi olmayan plaka az once
-            // cikan / iceride duran bir araca cok benziyorsa hayalet giris + borc URETILMEZ.
-            if (entryId == 0)
-            {
-                var suphe = BenzerPlakaSuphesi(plate);
-                if (suphe != null)
-                {
-                    ShowToast($"{plate}: giriş kaydı yok ve {suphe} plakasına çok benziyor - kamera yanlış okumuş olabilir. " +
-                              "Kayıt oluşturulmadı, bariyer açılmadı. Plakayı kontrol edip doğrusuyla onaylayın.", false);
-                    return;
-                }
-            }
-
             // ===== ABONELIK KONTROLU ARTIK BURADA (09.09.2026) =====
             //
             // SAHA VAKASI: "girerken abone aracini kamera okumadi, biz de goremedik;
@@ -1772,11 +1759,38 @@ public partial class PersonnelDashboardViewModel : ObservableObject
                     $"[CIKIS] {plate}: abonelik sorgusu basarisiz ({exAbone.Message}).");
             }
 
+            // YANLIS OKUMA KORUMASI (09.10.2026): kayitli ama acik girisi olmayan plaka az once
+            // cikan / iceride duran bir araca cok benziyorsa hayalet giris + borc URETILMEZ.
+            // ABONE MUAF (19.10.2026 - saha): HUNAT'ta iceride yuzlerce arac varken girisi okunmamis
+            // abonenin plakasi birine 1-2 karakter benziyor ve bariyer acilmiyordu. Abone cikista
+            // borclanmaz; eskisi gibi girisi olsa da olmasa da cikar.
+            if (entryId == 0 && !aboneMi)
+            {
+                var suphe = BenzerPlakaSuphesi(plate);
+                if (suphe != null)
+                {
+                    ShowToast($"{plate}: giriş kaydı yok ve {suphe} plakasına çok benziyor - kamera yanlış okumuş olabilir. " +
+                              "Kayıt oluşturulmadı, bariyer açılmadı. Plakayı kontrol edip doğrusuyla onaylayın.", false);
+                    return;
+                }
+            }
+
             // 3. Giris yoksa OTOMATIK GIRIS olustur (15 dk oncesine).
             if (entryId == 0)
             {
                 ShowToast($"{plate} icin giris kaydi yok, 15 dk oncesine otomatik giris olusturuluyor.", true);
                 entryId = await CreateAutoBackdatedEntryAsync(plate, vehicle);
+
+                // ABONE: giris kaydi olusturulamasa da (sunucu kayit acamiyor - 19.10 sabahi veritabani
+                // adresi degisince boyle oldu) bariyer ACILIR. Abone ucret odemez; kayit yazilamadigi
+                // icin aracin kapida beklemesinin anlami yok. Cikis kaydi yazilmaz (baglanacak giris yok).
+                if (entryId == 0 && aboneMi)
+                {
+                    ShowToast($"{plate}: ABONE - giriş kaydı oluşturulamadı ama abonelik geçerli, bariyer açılıyor (çıkış kaydı yazılmadı).", true);
+                    if (OnOpenExitGateRequested != null)
+                        await OnOpenExitGateRequested.Invoke(plate);
+                    return;
+                }
                 if (entryId == 0) { ShowToast("Otomatik giris olusturulamadi.", false); return; }
 
                 // 3b. GIRISI OLMAYAN ARAC -> ONCE BORCLANDIR, BARIYERI ACMA.
@@ -2321,6 +2335,18 @@ public partial class PersonnelDashboardViewModel : ObservableObject
 
         if (row == null)
         {
+            // ABONE (19.10.2026 - saha): girisi olmayan abone cevrimdisinda da cikar (cevrimici akisla
+            // ayni). Abonelik onbellekteki anlik goruntuden okunur; bulunamazsa eski davranis.
+            bool girissizAbone = false;
+            try { girissizAbone = anlik?.AktifAbonelik(plate, BolgeId) != null; } catch { /* onbellek okunamazsa abone sayilmaz */ }
+            if (girissizAbone)
+            {
+                ShowToast($"[ÇEVRİMDIŞI] {plate}: ABONE - giriş kaydı yok, abonelik geçerli. Bariyer açılıyor (çıkış kaydı yazılmadı).", true);
+                if (OnOpenExitGateRequested != null)
+                    await OnOpenExitGateRequested.Invoke(plate);
+                return;
+            }
+
             ShowToast($"[ÇEVRİMDIŞI] {plate}: Giriş kaydı bulunamadı. Bariyer açılmadı — " +
                       "gerekiyorsa \"Borçlu Çıkış\" ile geriye dönük giriş oluşturup çıkışı tamamlayın.", false);
             return;
