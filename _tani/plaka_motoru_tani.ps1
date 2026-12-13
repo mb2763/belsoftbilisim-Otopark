@@ -13,12 +13,12 @@
 #  KULLANIM (sorunlu bilgisayarda, normal PowerShell yeter):
 #     Set-ExecutionPolicy -Scope Process Bypass -Force
 #     .\plaka_motoru_tani.ps1
-#     .\plaka_motoru_tani.ps1 -Klasor "D:\KapaliOtopark"   # exe baska yerdeyse
+#     .\plaka_motoru_tani.ps1 -Klasor "E:\Projelerim\KapaliOtopark"   # exe baska yerdeyse
 #
 #  Ciktiyi (ekrandaki ozeti) gonderin.
 # =====================================================================
 param(
-    [string]$Klasor = "D:\KapaliOtopark",
+    [string]$Klasor = "E:\Projelerim\KapaliOtopark",
     [string]$ModelKlasoru = "C:\Otopark"
 )
 
