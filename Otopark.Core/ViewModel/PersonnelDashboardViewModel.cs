@@ -220,6 +220,108 @@ public partial class PersonnelDashboardViewModel : ObservableObject
             OfflineDurumMetni = "";
     }
 
+    // ===================== SUNUCU ARIZASINDA ÇEVRİMDIŞI YEDEK (14.12.2026) =====================
+
+    /// <summary>Bariyer kararina kadar her sunucu isteginin en uzun bekleme suresi (bkz. KritikIstekKapsami).</summary>
+    private static readonly TimeSpan BARIYER_KRITIK_ZAMAN_ASIMI = TimeSpan.FromSeconds(8);
+
+    // Son giris/cikis denemesi GECICI bir hatayla mi bitti (bariyer acilmadi, kesin bir ret de yok).
+    // GirisiSirayaAlAsync/CikisiSirayaAlAsync bunu doner; View plakayi tekrar okumaya acar.
+    private bool _girisGeciciHata;
+    private bool _cikisGeciciHata;
+
+    /// <summary>
+    /// SUNUCU ARIZASINDA ÇEVRİMDIŞI YEDEK (14.12.2026). Saha (Kayseri): "Sunucu bağlantısı
+    /// koptuğunda exe plakayı okuyor fakat bariyeri açmıyor. Bağlantı yokken OFFLINE olarak
+    /// bariyer açılmalı ve plaka kaydedilmeli."
+    ///
+    /// Cevrimdisi yedek yalnizca .NET AG istisnasi + /Saha/Nabiz'a ulasilamamasi BIRLIKTE olunca
+    /// devreye giriyordu. Sunucu ayakta ama arizali iken (veritabani kopuk: nabiz 401; is uclari
+    /// HTTP 500, bos govde, Result = null) nabiz "erisilebilir" diyor, giris/cikis akisi da
+    /// bariyer KAPALI halde duruyordu.
+    ///
+    /// Giris ve cikis akisi bariyer kararindan ONCE bir sunucu arizasi (istisna, zaman asimi,
+    /// HTTP 5xx, Result = null) gorurse bunu cagirir: cihaz ZORLA cevrimdisina alinir ve islem
+    /// MEVCUT cevrimdisi akisla tamamlanir (plaka yerel kuyruga yazilir - K1 - sonra bariyer
+    /// acilir, "[ÇEVRİMDIŞI – kaydedildi]" gosterilir). Nabiz 2 kez basarili olunca mod
+    /// kendiliginden Senkron'a, kuyruk bosalinca Cevrimici'ye doner.
+    ///
+    /// Is kurali reddi (kara liste, borc, "zaten icerde", sunucunun acik hata mesaji) bu yola
+    /// GIRMEZ - cagiran yalnizca sunucu arizasinda cagirir.
+    ///
+    /// Plaka/fotograf PARAMETREYLE verilir: arac sunucuyu beklerken kamera arkadaki aracin
+    /// plakasini Entry/ExitDetectedPlate'e yazmis olabilir; alan okunursa YANLIS arac kaydedilirdi.
+    ///
+    /// false: cevrimdisi katman yok ya da sunucu cevrimdisini kapatmis (K10). Cagiran eski hatayi
+    /// gosterir; deneme GECICI hata sayilir (kamera ayni plakayi tekrar deneyebilir).
+    /// </summary>
+    private async Task<bool> SunucuArizasindaCevrimdisiAsync(bool giris, string plate, string? foto, string? sebep)
+    {
+        var neden = string.IsNullOrWhiteSpace(sebep) ? "sunucu arızası" : sebep!;
+        if (OfflineBaglanti == null || OfflineKuyruk == null ||
+            !OfflineBaglanti.ZorlaCevrimdisi($"{(giris ? "giriş" : "çıkış")} {plate}: {neden}"))
+        {
+            if (giris) _girisGeciciHata = true; else _cikisGeciciHata = true;
+            return false;
+        }
+
+        if (giris) await DoApproveEntryOfflineAsync(plate, foto);
+        else await DoApproveExitOfflineAsync(plate);
+        return true;
+    }
+
+    /// <summary>Sunucu arizasi oldugu halde cevrimdisina gecilemediginde (K10 / katman yok) gosterilen metin.</summary>
+    private string CevrimdisiGecilemediMesaji(string plate, string? sebep) =>
+        $"{plate}: Sunucu hatası ({(string.IsNullOrWhiteSpace(sebep) ? "yanıt yok" : sebep)}). " +
+        "Çevrimdışı çalışma kullanılamıyor; bariyer açılmadı, tekrar deneyin.";
+
+    /// <summary>Istisnanin kisa aciklamasi (toast ve olay kaydi icin).</summary>
+    private static string ArizaSebebi(Exception ex)
+    {
+        for (var e = ex; e != null; e = e.InnerException)
+        {
+            if (e is TaskCanceledException || e is OperationCanceledException || e is TimeoutException) return "zaman aşımı";
+            if (e is HttpRequestException || e is System.Net.Sockets.SocketException) return "ağ hatası";
+            if (e is System.Text.Json.JsonException || e is Newtonsoft.Json.JsonException) return "bozuk yanıt";
+        }
+        return ex.Message;
+    }
+
+    /// <summary>
+    /// BARIYER ACILDIKTAN SONRA CIKIS KAYDI YAZILAMADI (14.12.2026).
+    ///
+    /// Kapali otopark cikis ucu ag hatasi / zaman asimi / 5xx / bos yanit verdiginde bariyer
+    /// ZATEN acilmis oluyor ve kayit kayboluyordu (yalniz kurtarma notu). Artik KAPALI_CIKIS
+    /// yerel kuyruga yazilir; baglanti gelince sunucu isler. Cikis aslinda yazilmissa sunucu
+    /// "AlreadyExited" ile TAMAM der - mukerrer cikis olusmaz. Cihaz cevrimdisina da alinir ki
+    /// arkadaki arac ayni zaman asimini beklemesin (K10 ise yalniz kuyruga yazilir).
+    /// Doner: kuyruga yazildi mi (false ise cagiran kurtarma notuna duser).
+    /// </summary>
+    private bool BariyerSonrasiCikisiKuyrugaAl(string plate, long entryId, bool ucretsiz, string neden,
+                                               string? foto, DateTime cikisZamani, string sebep)
+    {
+        if (OfflineKuyruk == null || entryId <= 0) return false;
+        try
+        {
+            var govde = new Otopark.Core.Offline.OfflineKapaliCikisGovdesi
+            {
+                EntryId = entryId,
+                UcretsizCikis = ucretsiz,
+                Neden = neden,
+                Photo = foto,
+                PersonelAciklama = $"Bariyer açıldı, çıkış kaydı sunucuya yazılamadı ({sebep}); yerel kuyruktan gönderildi ({LoggedZoneName}, Kullanıcı: {UserSession.UserId})"
+            };
+            OfflineKuyruk.Ekle("KAPALI_CIKIS", plate, UserSession.CompanyId, BolgeId, UserSession.UserId, cikisZamani, govde);
+        }
+        catch
+        {
+            return false;
+        }
+
+        OfflineBaglanti?.ZorlaCevrimdisi($"çıkış kaydı {plate}: {sebep}");
+        return true;
+    }
+
     public PersonnelDashboardViewModel(MainViewModel main, VehicleParkApiService vehicleApi,
         VehicleDefinitionApiService vehicleDefApi, ZoneApiService zoneApi,
         VehicleParkQueryService parkQuery, LookupApiService lookupApi)
@@ -692,8 +794,15 @@ public partial class PersonnelDashboardViewModel : ObservableObject
         var photo = _entryPendingPhotoBase64;
 
         // AG HATASI YEDEGI (09.10.2026): giris kaydi sunucuda olusmadan ag hatasi alinirsa
-        // islem cevrimdisi akisla tamamlanir (bkz. BaglantiDurumu.AgHatasiSonrasiKontrolAsync).
+        // islem cevrimdisi akisla tamamlanir.
+        // (14.12.2026) Yalniz ag hatasi degil HER sunucu arizasi (istisna, HTTP 5xx, Result = null)
+        // cevrimdisi akisa duser; bkz. SunucuArizasindaCevrimdisiAsync.
         bool girisKaydiOlustu = false;
+
+        // (14.12.2026) Bariyer kararina kadar her istek en cok ~8 sn bekler ve sunucu arizalari
+        // sayilir (servisler hatayi yutup "kayitli degil / abone degil" dondugunde ayirt etmek icin).
+        // Bariyer acilinca kapatilir; sonraki isler (doluluk, abonelik rozeti, borc) 30 sn bekleyebilir.
+        using var kritik = KritikIstekKapsami.Baslat(BARIYER_KRITIK_ZAMAN_ASIMI);
 
         // Son 5 dakikada benzer (Levenshtein <= 2) aktif giris var mi?
         // OCR farkli okumus olabilir (33BAT102 vs 33BT1021 gibi) - duplicate kayit onlenir.
@@ -723,6 +832,7 @@ public partial class PersonnelDashboardViewModel : ObservableObject
         if (TotalCapacity > 0 && CurrentVehicleCount >= TotalCapacity)
         {
             bool isSubscriber = false;
+            int abonelikArizaOnce = kritik.ArizaSayisi;
             try
             {
                 // BolgeId gonderilir: kapali otoparkta SADECE kapali otopark aboneligi gecerli
@@ -737,6 +847,14 @@ public partial class PersonnelDashboardViewModel : ObservableObject
 
             if (!isSubscriber)
             {
+                // (14.12.2026) Abonelik SUNUCU ARIZASI yuzunden ogrenilemediyse cevrimdisi akis
+                // karar verir: dolu otopark kurali orada da var, aboneligi onbellekten okur.
+                if (kritik.ArizaSayisi > abonelikArizaOnce)
+                {
+                    if (!await SunucuArizasindaCevrimdisiAsync(true, plate, photo, kritik.SonHata))
+                        ShowToast(CevrimdisiGecilemediMesaji(plate, kritik.SonHata), false);
+                    return;
+                }
                 ShowToast($"Otopark dolu ({CurrentVehicleCount}/{TotalCapacity}), sadece abonelere acik. {plate} girisi yapilamaz.", false);
                 return;
             }
@@ -746,21 +864,40 @@ public partial class PersonnelDashboardViewModel : ObservableObject
         try
         {
             // 1. Once plaka kayitli mi sorgula
+            int arizaOnce = kritik.ArizaSayisi;
             var vehicleCheck = await _vehicleDefApi.GetVehicleByPlateAsync(UserSession.CompanyId, plate);
+
+            // (14.12.2026) Arac sorgusu SUNUCU ARIZASIYLA dondu (5xx / bos yanit): "kayitli degil"
+            // sanip otomatik kayit denemek araci bir zaman asimi daha bekletir -> cevrimdisi akis.
+            if (vehicleCheck == null || kritik.ArizaSayisi > arizaOnce)
+            {
+                if (!await SunucuArizasindaCevrimdisiAsync(true, plate, photo, kritik.SonHata ?? "araç sorgusu yanıtsız"))
+                    ShowToast(CevrimdisiGecilemediMesaji(plate, kritik.SonHata), false);
+                return;
+            }
 
             if (vehicleCheck?.Result == null)
             {
                 // Plaka kayitli degil - OTOMATIK KAYIT (otomobil + bolgenin tarifesi).
                 // Onceden popup acilirdi; artik personel beklemeden hizli giris.
+                arizaOnce = kritik.ArizaSayisi;
                 var autoOk = await TryAutoRegisterVehicleAsync(plate);
                 if (!autoOk)
                 {
+                    // (14.12.2026) Kayit sunucu arizasina takildiysa (yutulmus istisna / 5xx) cevrimdisi akis.
+                    if (kritik.ArizaSayisi > arizaOnce &&
+                        await SunucuArizasindaCevrimdisiAsync(true, plate, photo, kritik.SonHata))
+                        return;
                     ShowToast($"{plate} icin otomatik arac kaydi yapilamadi.", false);
                     return;
                 }
+                arizaOnce = kritik.ArizaSayisi;
                 vehicleCheck = await _vehicleDefApi.GetVehicleByPlateAsync(UserSession.CompanyId, plate);
                 if (vehicleCheck?.Result == null)
                 {
+                    if ((vehicleCheck == null || kritik.ArizaSayisi > arizaOnce) &&
+                        await SunucuArizasindaCevrimdisiAsync(true, plate, photo, kritik.SonHata ?? "araç sorgusu yanıtsız"))
+                        return;
                     ShowToast("Otomatik kayit sonrasi arac dogrulanamadi.", false);
                     return;
                 }
@@ -791,12 +928,17 @@ public partial class PersonnelDashboardViewModel : ObservableObject
                 }
             };
 
+            arizaOnce = kritik.ArizaSayisi;
             var response = await _vehicleApi.AddEntryAsync(req);
             var json = JsonConvert.SerializeObject(req);
+            // (14.12.2026) AddEntryAsync 5xx'i de "Errors" olarak dondurur; ariza sayaci ayirt eder.
+            bool girisIstegiArizali = kritik.ArizaSayisi > arizaOnce;
 
             if (response == null)
             {
-                ShowToast("Sunucudan yanit alinamadi.", false);
+                // (14.12.2026) Yanitsiz giris = sunucu arizasi -> cevrimdisi akis (yerel kayit + bariyer).
+                if (!await SunucuArizasindaCevrimdisiAsync(true, plate, photo, kritik.SonHata ?? "giriş yanıtı boş"))
+                    ShowToast("Sunucudan yanit alinamadi.", false);
                 return;
             }
 
@@ -809,6 +951,7 @@ public partial class PersonnelDashboardViewModel : ObservableObject
                 // Varsa arac fiziksel olarak kapida bekliyordur; YENI KAYIT
                 // URETMEDEN mevcut girisi kullanip bariyeri acmak dogrudur.
                 // Yoksa gercek bir hatadir: bariyer ACILMAZ.
+                int aramaArizaOnce = kritik.ArizaSayisi;
                 long zatenVarId = await MevcutAcikGirisBulAsync(plate);
 
                 if (zatenVarId > 0)
@@ -816,11 +959,21 @@ public partial class PersonnelDashboardViewModel : ObservableObject
                     ShowToast($"{plate}: Bu arac zaten kayitli (giris #{zatenVarId}). " +
                               "Yeni kayit olusturulmadi, bariyer aciliyor.", true);
                     BariyeriHemenAc(plate);
+                    kritik.Dispose();   // (14.12.2026) liste yenilemesi kritik degil, normal sureyle
                     await LoadParkDataAsync();
 
                     EntryDetectedPlate = "";
                     _entryPendingPhotoBase64 = "";
                     return;
+                }
+
+                // (14.12.2026) Hata HTTP 5xx ile geldiyse ya da acik giris aramasi da sunucu arizasina
+                // takildiysa bu bir IS KURALI REDDI DEGIL, sunucu arizasidir -> cevrimdisi akis.
+                // (Ornek: veritabani kopuk; sunucu "kayit olusturulamadi" doner, arama da 500 alir.)
+                if (girisIstegiArizali || kritik.ArizaSayisi > aramaArizaOnce)
+                {
+                    if (await SunucuArizasindaCevrimdisiAsync(true, plate, photo, kritik.SonHata))
+                        return;
                 }
 
                 var errorMsg = string.Join(", ", response.Errors
@@ -860,6 +1013,11 @@ public partial class PersonnelDashboardViewModel : ObservableObject
 
                 if (mevcutGirisId <= 0)
                 {
+                    // (14.12.2026) Sonucsuz yanit + acik giris yok: sunucu kayit olusturamadi. Arac
+                    // kapida bekliyor -> cevrimdisi akis (yerel kayit + bariyer). Sunucu senkronda
+                    // ayni plaka icin +-3 dk icinde giris bulursa yeni kayit acmaz (mukerrer olmaz).
+                    if (await SunucuArizasindaCevrimdisiAsync(true, plate, photo, "giriş sonucu boş (Result = null)"))
+                        return;
                     ShowToast($"{plate}: Giris KAYDEDILEMEDI (sunucu kayit olusturmadi). " +
                               "Bariyer acilmadi, lutfen tekrar deneyin.", false);
                     EntryDetectedPlate = "";
@@ -872,6 +1030,7 @@ public partial class PersonnelDashboardViewModel : ObservableObject
 
                 // Listeyi sunucudan tazele: mevcut giris satiri ekrana gelsin.
                 BariyeriHemenAc(plate);
+                kritik.Dispose();   // (14.12.2026) liste yenilemesi kritik degil, normal sureyle
                 await LoadParkDataAsync();
 
                 EntryDetectedPlate = "";
@@ -889,6 +1048,7 @@ public partial class PersonnelDashboardViewModel : ObservableObject
             // (doluluk/abonelik/borc) arkasindan devam eder.
             girisKaydiOlustu = true;
             BariyeriHemenAc(vehDef?.Plate);
+            kritik.Dispose();   // (14.12.2026) bariyer acildi; kalan isler normal sureyle
 
             // Plaka okundugunda zaten kaydedilmis snapshot'larin ilk yolunu al
             var imgPath = GetFirstSnapshotPath(isEntry: true);
@@ -980,14 +1140,13 @@ public partial class PersonnelDashboardViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            if (!girisKaydiOlustu && OfflineBaglanti != null &&
-                Otopark.Core.Offline.BaglantiDurumu.AgHatasiMi(ex) &&
-                await OfflineBaglanti.AgHatasiSonrasiKontrolAsync("giriş"))
-            {
-                ShowToast($"{plate}: Sunucuya ulaşılamadı - çevrimdışı moda geçildi, giriş yerel işleniyor.", false);
-                await DoApproveEntryOfflineAsync();
+            // (14.12.2026) Bariyer kararindan ONCE her istisna (ag, zaman asimi, bozuk/bos yanit)
+            // sunucu arizasi sayilir ve cevrimdisi akisa dusulur. Onceden yalniz ag istisnasi +
+            // anlik nabiz da basarisizsa dusuluyordu; sunucu ayakta-arizaliyken bariyer kapali kaliyordu.
+            // Bariyer acildiktan sonraki istisnada giris sunucuda zaten var; yerel akisa dusulmez.
+            if (!girisKaydiOlustu &&
+                await SunucuArizasindaCevrimdisiAsync(true, plate, photo, ArizaSebebi(ex)))
                 return;
-            }
             ShowToast("API Hatasi: " + ex.Message, false);
         }
     }
@@ -1000,17 +1159,20 @@ public partial class PersonnelDashboardViewModel : ObservableObject
     /// eklenmiş satırları içerir) ile AnlikGoruntu'nun (sunucudan en son çekilen
     /// önbellek) abonelik bilgisi birlikte kullanılır. K1 gereği: kuyruğa YAZMA
     /// tamamlanmadan (Ekle() dönmeden) bariyer AÇILMAZ.
+    /// (14.12.2026) plakaZorla/fotoZorla: cevrimici akistan sunucu arizasiyla dusuldugunde o
+    /// aracin degerleri verilir (alanlar bu arada arkadaki aracin okumasiyla degismis olabilir).
     /// </summary>
-    private async Task DoApproveEntryOfflineAsync()
+    private async Task DoApproveEntryOfflineAsync(string? plakaZorla = null, string? fotoZorla = null)
     {
         if (OfflineKuyruk == null)
         {
+            _girisGeciciHata = true;   // (14.12.2026) kesin ret degil; kamera tekrar deneyebilir
             ShowToast("Çevrimdışı katman kurulmadı; giriş işlenemedi.", false);
             return;
         }
 
-        var plate = EntryDetectedPlate.Trim();
-        var photo = _entryPendingPhotoBase64;
+        var plate = (plakaZorla ?? EntryDetectedPlate).Trim();
+        var photo = fotoZorla ?? _entryPendingPhotoBase64;
 
         var recentSimilar = _allVehicles
             .Where(v => v.ExitDateTime == null && v.ParkType != "Iptal")
@@ -1092,13 +1254,14 @@ public partial class PersonnelDashboardViewModel : ObservableObject
             UpdateParkCounts();
             ApplyFiltersInternal();
 
-            ShowToast($"[ÇEVRİMDIŞI] {plate} girişi yerel kaydedildi, bariyer açıldı. Bağlantı gelince sunucuya gönderilecek.", true);
+            ShowToast($"[ÇEVRİMDIŞI – kaydedildi] {plate} girişi yerel kaydedildi, bariyer açıldı. Bağlantı gelince sunucuya gönderilecek.", true);
 
             EntryDetectedPlate = "";
             _entryPendingPhotoBase64 = "";
         }
         catch (Exception ex)
         {
+            _girisGeciciHata = true;   // (14.12.2026) yerel yazim basarisiz, bariyer acilmadi
             ShowToast("Çevrimdışı giriş hatası: " + ex.Message, false);
         }
     }
@@ -1146,8 +1309,12 @@ public partial class PersonnelDashboardViewModel : ObservableObject
     /// GIRISTE SONUCU DAHA AGIR: kayit hic olusmaz, dolayisiyla borc da YAZILMAZ.
     /// Arac icerideyken sistemde gorunmez ve cikista "girisi yok" muamelesi gorur;
     /// ucret tahsil edilemez. Bu yuzden cikisla ayni sekilde SIRAYA ALINIYOR.
+    ///
+    /// (14.12.2026) Doner: sonuc KESIN mi (bariyer acildi ya da gecerli bir ret: kara liste,
+    /// dolu, zaten icerde...). false = GECICI hata (kuyruk dolu, sunucu arizasi + cevrimdisi
+    /// kullanilamiyor, yerel yazim hatasi); View bu plakayi tekrar okumaya acar.
     /// </summary>
-    public async Task GirisiSirayaAlAsync(string plate, string photoBase64)
+    public async Task<bool> GirisiSirayaAlAsync(string plate, string photoBase64)
     {
         const int MAX_BEKLEYEN = 3;
         const int BEKLEME_SANIYE = 45;
@@ -1155,7 +1322,7 @@ public partial class PersonnelDashboardViewModel : ObservableObject
         if (_girisKuyrugu >= MAX_BEKLEYEN)
         {
             ShowToast($"{plate}: giris kuyrugu dolu, islem yapilamadi. Lutfen tekrar okutunuz.", false);
-            return;
+            return false;
         }
 
         System.Threading.Interlocked.Increment(ref _girisKuyrugu);
@@ -1164,15 +1331,21 @@ public partial class PersonnelDashboardViewModel : ObservableObject
             if (!await _girisKilidi.WaitAsync(TimeSpan.FromSeconds(BEKLEME_SANIYE)))
             {
                 ShowToast($"{plate}: onceki islem uzun surdu, giris yapilamadi. Tekrar okutunuz.", false);
-                return;
+                return false;
             }
 
             try
             {
                 // Kuyrukta beklerken baska bir okuma bu alanlari degistirmis olabilir;
                 // kendi degerlerimizle YENIDEN kuruyoruz.
+                // (14.12.2026) Plaka da yeniden kurulur (cikis kuyrugundaki gibi): onceki aracin
+                // basarili girisi EntryDetectedPlate'i bosaltiyordu; sirada bekleyen arac
+                // "Onaylanacak plaka yok" ile dusuyor, suppress yuzunden 2 dk tekrar okunmuyordu.
+                EntryDetectedPlate = plate;
                 SetPendingEntry(plate, photoBase64);
+                _girisGeciciHata = false;
                 await DoApproveEntryAsync();
+                return !_girisGeciciHata;
             }
             finally
             {
@@ -1576,13 +1749,30 @@ public partial class PersonnelDashboardViewModel : ObservableObject
         var plate = ExitDetectedPlate.Trim();
 
         // AG HATASI YEDEGI (09.10.2026): bariyer acilmadan ag hatasi alinirsa cikis
-        // cevrimdisi akisla tamamlanir (bkz. BaglantiDurumu.AgHatasiSonrasiKontrolAsync).
+        // cevrimdisi akisla tamamlanir.
+        // (14.12.2026) Her sunucu arizasi (istisna, HTTP 5xx, bos yanit) cevrimdisi akisa duser;
+        // bkz. SunucuArizasindaCevrimdisiAsync.
         bool cevrimdisiYedekUygun = true;
+
+        // (14.12.2026) Bariyer ve cikis kaydi yazilana kadar her istek en cok ~8 sn bekler (cikis
+        // sirali islenir; uzun bekleme arkadaki araci da durdurur) ve sunucu arizalari sayilir.
+        using var kritik = KritikIstekKapsami.Baslat(BARIYER_KRITIK_ZAMAN_ASIMI);
 
         try
         {
             // 1. Plaka kayitli mi? Degilse otomatik kayit yap.
+            int arizaOnce = kritik.ArizaSayisi;
             var response = await _vehicleDefApi.GetVehicleByPlateAsync(UserSession.CompanyId, plate);
+
+            // (14.12.2026) Arac sorgusu SUNUCU ARIZASIYLA dondu (5xx / bos yanit): "kayitli degil"
+            // sanilip otomatik kayit / hayalet giris denenmez -> cevrimdisi akis.
+            if (response == null || kritik.ArizaSayisi > arizaOnce)
+            {
+                if (!await SunucuArizasindaCevrimdisiAsync(false, plate, null, kritik.SonHata ?? "araç sorgusu yanıtsız"))
+                    ShowToast(CevrimdisiGecilemediMesaji(plate, kritik.SonHata), false);
+                return;
+            }
+
             if (response?.Result == null)
             {
                 // YANLIS OKUMA KORUMASI (09.10.2026): kayitsiz plaka az once cikan / iceride
@@ -1595,10 +1785,25 @@ public partial class PersonnelDashboardViewModel : ObservableObject
                     return;
                 }
 
+                arizaOnce = kritik.ArizaSayisi;
                 var autoOk = await TryAutoRegisterVehicleAsync(plate);
-                if (!autoOk) { ShowToast($"{plate} otomatik kayit basarisiz.", false); return; }
+                if (!autoOk)
+                {
+                    // (14.12.2026) Kayit sunucu arizasina takildiysa cevrimdisi akis.
+                    if (kritik.ArizaSayisi > arizaOnce &&
+                        await SunucuArizasindaCevrimdisiAsync(false, plate, null, kritik.SonHata))
+                        return;
+                    ShowToast($"{plate} otomatik kayit basarisiz.", false); return;
+                }
+                arizaOnce = kritik.ArizaSayisi;
                 response = await _vehicleDefApi.GetVehicleByPlateAsync(UserSession.CompanyId, plate);
-                if (response?.Result == null) { ShowToast("Arac dogrulanamadi.", false); return; }
+                if (response?.Result == null)
+                {
+                    if ((response == null || kritik.ArizaSayisi > arizaOnce) &&
+                        await SunucuArizasindaCevrimdisiAsync(false, plate, null, kritik.SonHata ?? "araç sorgusu yanıtsız"))
+                        return;
+                    ShowToast("Arac dogrulanamadi.", false); return;
+                }
             }
 
             var vehicle = response.Result;
@@ -1678,6 +1883,11 @@ public partial class PersonnelDashboardViewModel : ObservableObject
 
                     if (!borcDurumu.basarili)
                     {
+                        // (14.12.2026) Borc sorgusu istisnayla dondu = sunucu arizasi -> cevrimdisi akis.
+                        // Orada cikisi az once kayitli arac icin YENI KAYIT URETILMEZ, yalniz bariyer acilir.
+                        if (await SunucuArizasindaCevrimdisiAsync(false, plate, null, kritik.SonHata ?? "borç sorgusu"))
+                            return;
+
                         // Borc sorgusu basarisizsa "borcsuz" VARSAYILMAZ (fail-closed).
                         ShowToast($"{plate}: cikisi yapilmis ancak borc sorgulanamadi. " +
                                   "Bariyer acilmadi, tekrar deneyiniz.", false);
@@ -1779,6 +1989,7 @@ public partial class PersonnelDashboardViewModel : ObservableObject
             if (entryId == 0)
             {
                 ShowToast($"{plate} icin giris kaydi yok, 15 dk oncesine otomatik giris olusturuluyor.", true);
+                arizaOnce = kritik.ArizaSayisi;
                 entryId = await CreateAutoBackdatedEntryAsync(plate, vehicle);
 
                 // ABONE: giris kaydi olusturulamasa da (sunucu kayit acamiyor - 19.10 sabahi veritabani
@@ -1791,7 +2002,15 @@ public partial class PersonnelDashboardViewModel : ObservableObject
                         await OnOpenExitGateRequested.Invoke(plate);
                     return;
                 }
-                if (entryId == 0) { ShowToast("Otomatik giris olusturulamadi.", false); return; }
+                if (entryId == 0)
+                {
+                    // (14.12.2026) Giris sunucu arizasi (5xx / zaman asimi) yuzunden acilamadiysa
+                    // cevrimdisi akis: girissiz arac BORCLU cikar (geriye donuk GIRIS + KAPALI_CIKIS kuyrukta).
+                    if (kritik.ArizaSayisi > arizaOnce &&
+                        await SunucuArizasindaCevrimdisiAsync(false, plate, null, kritik.SonHata))
+                        return;
+                    ShowToast("Otomatik giris olusturulamadi.", false); return;
+                }
 
                 // 3b. GIRISI OLMAYAN ARAC -> ONCE BORCLANDIR, BARIYERI ACMA.
                 // Onceden bu yolda hicbir borc olusmuyordu: adim 4 yalnizca MEVCUT borclari
@@ -1846,6 +2065,7 @@ public partial class PersonnelDashboardViewModel : ObservableObject
                             $"Borc odenmeden cikis bariyeri ACILMAZ - lutfen kiosk cihazindan odeme yapiniz.",
                             false);
 
+                        kritik.Dispose();   // (14.12.2026) liste yenilemesi kritik degil, normal sureyle
                         try { await LoadParkDataAsync(); } catch { }
                         return;   // BARIYER ACILMAZ
                     }
@@ -1869,12 +2089,11 @@ public partial class PersonnelDashboardViewModel : ObservableObject
             if (!creditInfo.basarili)
             {
                 // Sunucu gercekten erisilemiyorsa cevrimdisina gecilir ve cikis yerel kurallarla yapilir.
-                if (OfflineBaglanti != null && await OfflineBaglanti.AgHatasiSonrasiKontrolAsync("çıkış borç sorgusu"))
-                {
-                    ShowToast($"{plate}: Sunucuya ulaşılamadı - çevrimdışı moda geçildi, çıkış yerel işleniyor.", false);
-                    await DoApproveExitOfflineAsync();
+                // (14.12.2026) Borc sorgusu istisnayla dondu (ag / zaman asimi / 5xx / bozuk yanit) =
+                // sunucu arizasi. Onceden ek bir nabiz denenip sunucu "erisilebilir" derse (veritabani
+                // kopukken nabiz 401 doner) cikis duruyordu; artik dogrudan cevrimdisi akis.
+                if (await SunucuArizasindaCevrimdisiAsync(false, plate, null, kritik.SonHata ?? "borç sorgusu"))
                     return;
-                }
                 ShowToast(
                     $"{plate}: Borç bilgisi alınamadı (sunucuya ulaşılamıyor). " +
                     "Güvenlik gereği çıkış yapılmadı. Bağlantıyı kontrol edin.",
@@ -2155,6 +2374,35 @@ public partial class PersonnelDashboardViewModel : ObservableObject
                 // ayni girise IKINCI cikis kaydi acilirdi. Bariyer de ACILMAZ.
                 if (kc == null)
                 {
+                    // (14.12.2026) BARIYER ZATEN ACILDI; cikis sunucuya yazilamadi (ag hatasi,
+                    // zaman asimi, 5xx, bos yanit). Kayit KAYBOLMASIN: KAPALI_CIKIS yerel kuyruga
+                    // yazilir, baglanti gelince sunucu isler (cikis aslinda yazildiysa sunucu
+                    // "AlreadyExited" ile TAMAM der, mukerrer olmaz). Yazilamazsa eski kurtarma notu.
+                    bool cikisUcretsiz = aboneMi || washBypass || ucretsizCikis;
+                    string kuyrukSebebi = kapaliCikis.AgHatasi ? "ağ hatası / zaman aşımı" : (kritik.SonHata ?? "sunucu yanıtı yok");
+                    if (BariyerSonrasiCikisiKuyrugaAl(plate, entryId, cikisUcretsiz,
+                            aboneMi ? "ABONE" : (cikisUcretsiz ? "UCRETSIZ" : "ODENDI"),
+                            exitReq.Photo, exitReq.ExitTimeStamp, kuyrukSebebi))
+                    {
+                        if (existingRow == null)
+                            existingRow = _allVehicles.FirstOrDefault(v => v.EntryId == entryId && v.ExitDateTime == null);
+                        if (existingRow != null)
+                        {
+                            existingRow.ExitDateTime = DateTime.Now;
+                            existingRow.ExitPlateImagePath = GetFirstSnapshotPath(isEntry: false);
+                            existingRow.ParkType = "Cikis";
+                            existingRow.ExitFee = existingRow.CurrentDebt;
+                            existingRow.CurrentDebt = 0;
+                            existingRow.TotalDebt = existingRow.OldDebt;
+                        }
+                        UpdateParkCounts();
+                        ApplyFiltersInternal();
+                        ShowToast($"[ÇEVRİMDIŞI – kaydedildi] {plate}: bariyer açıldı; çıkış kaydı sunucuya yazılamadı ({kuyrukSebebi}), " +
+                                  "yerel kuyruğa alındı, bağlantı gelince gönderilecek.", true);
+                        ExitDetectedPlate = "";
+                        return;
+                    }
+
                     // BARIYER ZATEN ACILDI (madde 4-b). Vaka kaybolmasin diye
                     // hem personele hem kurtarma notuna yazilir.
                     ShowToast($"{plate}: BARIYER ACILDI ama CIKIS KAYDI OLUSMADI (sunucu yaniti yok). Kaydi elle tamamlayin!", false);
@@ -2208,6 +2456,8 @@ public partial class PersonnelDashboardViewModel : ObservableObject
                     return;
                 }
             }
+
+            kritik.Dispose();   // (14.12.2026) cikis yazildi; doluluk/liste yenilemesi normal sureyle
 
             // Cikis yapan aracin YEREL satiri isaretlenmezse "Bos/Dolu" sayaci dusmez;
             // UpdateParkCounts sayimi _allVehicles uzerinden yapar.
@@ -2273,14 +2523,11 @@ public partial class PersonnelDashboardViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            if (cevrimdisiYedekUygun && OfflineBaglanti != null &&
-                Otopark.Core.Offline.BaglantiDurumu.AgHatasiMi(ex) &&
-                await OfflineBaglanti.AgHatasiSonrasiKontrolAsync("çıkış"))
-            {
-                ShowToast($"{plate}: Sunucuya ulaşılamadı - çevrimdışı moda geçildi, çıkış yerel işleniyor.", false);
-                await DoApproveExitOfflineAsync();
+            // (14.12.2026) Bariyer kararindan ONCE her istisna sunucu arizasi sayilir -> cevrimdisi
+            // akis (onceden yalniz ag istisnasi + anlik nabiz da basarisizsa).
+            if (cevrimdisiYedekUygun &&
+                await SunucuArizasindaCevrimdisiAsync(false, plate, null, ArizaSebebi(ex)))
                 return;
-            }
             ShowToast("API Hatasi: " + ex.Message, false);
         }
     }
@@ -2294,16 +2541,21 @@ public partial class PersonnelDashboardViewModel : ObservableObject
     /// Ödeme kanalı (kiosk/Pavo) offline masaüstünden erişilemez; bu yüzden mevcut borç
     /// (anlık görüntüdeki eski borç + bu konaklamanın henüz sunucuya yazılmamış ücreti)
     /// sıfırın üzerindeyse çıkış burada da REDDEDİLİR (fail-closed, online ile aynı kural).
+    /// (09.10.2026'dan beri borclu arac da cikar, BORCLU kaydedilir - asagidaki not.)
+    /// (14.12.2026) Girisi bulunamayan arac da artik cikar: geriye donuk GIRIS + BORCLU
+    /// KAPALI_CIKIS kuyruga yazilir (bkz. asagidaki "row == null" dali). plakaZorla: cevrimici
+    /// akistan sunucu arizasiyla dusuldugunde o aracin plakasi (alan bu arada degismis olabilir).
     /// </summary>
-    private async Task DoApproveExitOfflineAsync()
+    private async Task DoApproveExitOfflineAsync(string? plakaZorla = null)
     {
         if (OfflineKuyruk == null)
         {
+            _cikisGeciciHata = true;   // (14.12.2026) kesin ret degil; kamera tekrar deneyebilir
             ShowToast("Çevrimdışı katman kurulmadı; çıkış işlenemedi.", false);
             return;
         }
 
-        var plate = ExitDetectedPlate.Trim();
+        var plate = (plakaZorla ?? ExitDetectedPlate).Trim();
         var anlik = OfflineAnlik;
 
         var row = _allVehicles.FirstOrDefault(v =>
@@ -2347,8 +2599,78 @@ public partial class PersonnelDashboardViewModel : ObservableObject
                 return;
             }
 
-            ShowToast($"[ÇEVRİMDIŞI] {plate}: Giriş kaydı bulunamadı. Bariyer açılmadı — " +
-                      "gerekiyorsa \"Borçlu Çıkış\" ile geriye dönük giriş oluşturup çıkışı tamamlayın.", false);
+            // ===== GIRISI BULUNAMAYAN ARAC (14.12.2026) =====
+            // Saha (Kayseri): "Bağlantı yokken OFFLINE olarak bariyer açılmalı ve plaka kaydedilmeli."
+            // Onceden bariyer acilmiyor, personelin "Borclu Cikis" dugmesine basmasi bekleniyordu;
+            // otomatik onayda arac kapida kaliyordu.
+            //
+            // 1) Ayni plaka az once (TEKRAR_OKUMA_DK) cikis yaptiysa bu bariyerdeki IKINCI okumadir:
+            //    YENI KAYIT URETILMEZ, yalniz bariyer tekrar acilir (cevrimici akisla ayni ilke;
+            //    borc burada dogrulanamaz, cevrimdisi politika geregi arac bekletilmez).
+            const int TEKRAR_OKUMA_DK = 30;   // cevrimici DoApproveExitAsync ile ayni pencere
+            var sonCikis = _allVehicles
+                .Where(v => PlakaAyniMi(v.Plate, plate) && v.ExitDateTime != null && v.ParkType != "Iptal")
+                .OrderByDescending(v => v.ExitDateTime)
+                .FirstOrDefault();
+            if (sonCikis?.ExitDateTime != null &&
+                (DateTime.Now - sonCikis.ExitDateTime.Value).TotalMinutes <= TEKRAR_OKUMA_DK)
+            {
+                ShowToast($"[ÇEVRİMDIŞI] {plate}: çıkışı zaten kayıtlı ({sonCikis.ExitDateTime.Value:HH:mm:ss}). " +
+                          "Yeni kayıt oluşturulmadı, bariyer açılıyor.", true);
+                if (OnOpenExitGateRequested != null)
+                    await OnOpenExitGateRequested.Invoke(plate);
+                ExitDetectedPlate = "";
+                return;
+            }
+
+            // 2) Az once cikan / iceride duran bir araca 1-2 karakter benziyorsa yanlis okumadir
+            //    (cevrimici BenzerPlakaSuphesi ile ayni): kayit uretilmez, bariyer kapali kalir.
+            var suphe = BenzerPlakaSuphesi(plate);
+            if (suphe != null)
+            {
+                ShowToast($"[ÇEVRİMDIŞI] {plate}: giriş kaydı yok ve {suphe} plakasına çok benziyor - kamera yanlış okumuş olabilir. " +
+                          "Kayıt oluşturulmadı, bariyer açılmadı. Plakayı kontrol edip doğrusuyla onaylayın.", false);
+                return;
+            }
+
+            // 3) Personelin "Borclu Cikis" dugmesiyle yaptigi isin AYNISI, onay sorulmadan:
+            //    15 dk geriye donuk GIRIS + NOT + BORCLU KAPALI_CIKIS kuyruga yazilir (K1: yazim
+            //    bitmeden bariyer acilmaz). Senkronda sunucu girisi acar, girisin borcunu yazar ve
+            //    cikisi "BORCLU" kaydeder; borc aracin hesabinda kalir, sonraki geliste tahsil edilir.
+            //    Arac tipi cevrimdisi giristeki gibi: arac karti yoksa bolgenin otomatik arac tipi.
+            long girissizAracTipi = 0;
+            try { girissizAracTipi = anlik?.AracBul(plate)?.AracTipiId ?? anlik?.OtoAracTipiOku() ?? 0; } catch { /* onbellek okunamazsa 0 */ }
+            var girissiz = new VehicleRow
+            {
+                EntryId = 0,
+                Plate = plate,
+                ParkingName = LoggedZoneName,
+                ParkType = "Giris",
+                EntryDateTime = DateTime.Now,
+                VehicleTypeId = girissizAracTipi,
+                EntryType = "N",
+                ExitPlateImagePath = GetFirstSnapshotPath(isEntry: false)
+            };
+            var (acilsin, mesaj, basarili) = await BorcluCikisYapOfflineAsync(girissiz, onaySor: false);
+            if (!acilsin || !basarili)
+            {
+                _cikisGeciciHata = true;
+                ShowToast(string.IsNullOrWhiteSpace(mesaj)
+                    ? $"[ÇEVRİMDIŞI] {plate}: Giriş kaydı yok ve yerel kayıt yazılamadı. Bariyer açılmadı."
+                    : mesaj, false);
+                return;
+            }
+
+            _allVehicles.Insert(0, girissiz);   // ikinci okumada (1) devreye girsin, listede gorunsun
+            UpdateParkCounts();
+            ApplyFiltersInternal();
+
+            if (OnOpenExitGateRequested != null)
+                await OnOpenExitGateRequested.Invoke(plate);
+
+            ShowToast("[ÇEVRİMDIŞI – kaydedildi] Giriş kaydı yok, geriye dönük giriş oluşturuldu. " +
+                      mesaj.Replace("[ÇEVRİMDIŞI] ", ""), true);
+            ExitDetectedPlate = "";
             return;
         }
 
@@ -2407,12 +2729,13 @@ public partial class PersonnelDashboardViewModel : ObservableObject
             ApplyFiltersInternal();
 
             ShowToast(ucretsizCikis
-                ? $"[ÇEVRİMDIŞI] {plate} çıkışı yerel kaydedildi, bariyer açıldı."
-                : $"[ÇEVRİMDIŞI] {plate}: {toplamBorc:0.##} TL borç doğrulanamadı - BORÇLU çıkış yerel kaydedildi, bariyer açıldı.", ucretsizCikis);
+                ? $"[ÇEVRİMDIŞI – kaydedildi] {plate} çıkışı yerel kaydedildi, bariyer açıldı."
+                : $"[ÇEVRİMDIŞI – kaydedildi] {plate}: {toplamBorc:0.##} TL borç doğrulanamadı - BORÇLU çıkış yerel kaydedildi, bariyer açıldı.", ucretsizCikis);
             ExitDetectedPlate = "";
         }
         catch (Exception ex)
         {
+            _cikisGeciciHata = true;   // (14.12.2026) yerel yazim basarisiz, bariyer acilmadi
             ShowToast("Çevrimdışı çıkış hatası: " + ex.Message, false);
         }
     }
@@ -2501,8 +2824,10 @@ public partial class PersonnelDashboardViewModel : ObservableObject
     /// da çevrimdışı açılmamışsa, ör. çevrimdışı moda geçmeden hemen önce sunucudan yüklenen
     /// bir satırın girişi bir şekilde bulunamıyorsa) burada 15 dk geriye dönük bir GİRİŞ
     /// kalemi de yazılır — tıpkı online CreateAutoBackdatedEntryAsync gibi, ama yerel kuyruğa.
+    /// (14.12.2026) onaySor=false: kamera cikisinda girisi bulunamayan arac icin otomatik
+    /// cagrilir (DoApproveExitOfflineAsync); personel onayi sorulmaz, not metni buna gore yazilir.
     /// </summary>
-    private async Task<(bool acilsin, string mesaj, bool basarili)> BorcluCikisYapOfflineAsync(VehicleRow? row)
+    private async Task<(bool acilsin, string mesaj, bool basarili)> BorcluCikisYapOfflineAsync(VehicleRow? row, bool onaySor = true)
     {
         if (row == null || string.IsNullOrWhiteSpace(row.Plate))
             return (false, "Once listeden arac seciniz.", false);
@@ -2551,7 +2876,7 @@ public partial class PersonnelDashboardViewModel : ObservableObject
             decimal borc = row.EntryId <= 0 ? (eskiBorc + yerelUcret) : Math.Max(eskiBorc, yerelUcret);
             bool borcsuzCikis = aboneMi || borc <= 0;
 
-            bool onay = borcsuzCikis
+            bool onay = borcsuzCikis || !onaySor   // (14.12.2026) otomatik cagri: onay sorulmaz
                 ? true
                 : OnConfirmRequired != null
                 ? await OnConfirmRequired.Invoke(
@@ -2566,6 +2891,8 @@ public partial class PersonnelDashboardViewModel : ObservableObject
 
             string personelNotu = borcsuzCikis
                 ? $"[ÇEVRİMDIŞI] Borçsuz çıkış - kayıt oluşturuldu ({LoggedZoneName}, Kullanıcı: {UserSession.UserId})"
+                : !onaySor
+                ? $"[ÇEVRİMDIŞI] Otomatik borçlu çıkış - giriş kaydı bulunamadı, borç doğrulanamadı ({borc:0.##} TL, {LoggedZoneName}, Kullanıcı: {UserSession.UserId})"
                 : $"[ÇEVRİMDIŞI] Personel bariyeri açtı - borçlandırılarak çıkış yapıldı ({LoggedZoneName}, Kullanıcı: {UserSession.UserId})";
 
             var cikisGovde = new Otopark.Core.Offline.OfflineKapaliCikisGovdesi
@@ -3095,8 +3422,11 @@ public partial class PersonnelDashboardViewModel : ObservableObject
     /// KUYRUK SINIRI: ayni anda en fazla MAX_BEKLEYEN arac beklenir. Kamera ayni
     /// plakayi tekrar tekrar okursa kuyruk sisip dakikalar sonra alakasiz cikislar
     /// islenmesin diye. Sinir asilirsa personele uyari gosterilir.
+    ///
+    /// (14.12.2026) Doner: sonuc KESIN mi (bariyer acildi ya da gecerli bir ret: borc, yanlis
+    /// okuma suphesi...). false = GECICI hata; View bu plakayi tekrar okumaya acar.
     /// </summary>
-    public async Task CikisiSirayaAlAsync(string plate, string[] snapshotPaths, string entryImagePath)
+    public async Task<bool> CikisiSirayaAlAsync(string plate, string[] snapshotPaths, string entryImagePath)
     {
         const int MAX_BEKLEYEN = 3;
         const int BEKLEME_SANIYE = 45;
@@ -3104,7 +3434,7 @@ public partial class PersonnelDashboardViewModel : ObservableObject
         if (_cikisKuyrugu >= MAX_BEKLEYEN)
         {
             ShowToast($"{plate}: cikis kuyrugu dolu, islem yapilamadi. Lutfen tekrar okutunuz.", false);
-            return;
+            return false;
         }
 
         System.Threading.Interlocked.Increment(ref _cikisKuyrugu);
@@ -3115,7 +3445,7 @@ public partial class PersonnelDashboardViewModel : ObservableObject
             if (!await _cikisKilidi.WaitAsync(TimeSpan.FromSeconds(BEKLEME_SANIYE)))
             {
                 ShowToast($"{plate}: onceki islem uzun surdu, cikis yapilamadi. Tekrar okutunuz.", false);
-                return;
+                return false;
             }
 
             try
@@ -3126,7 +3456,9 @@ public partial class PersonnelDashboardViewModel : ObservableObject
                 ExitPlateSnapshotPaths = snapshotPaths ?? Array.Empty<string>();
                 ExitEntryImagePath = entryImagePath ?? "";
 
+                _cikisGeciciHata = false;
                 await DoApproveExitAsync();
+                return !_cikisGeciciHata;
             }
             finally
             {

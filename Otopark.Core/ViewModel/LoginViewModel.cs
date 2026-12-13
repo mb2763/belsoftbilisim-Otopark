@@ -113,7 +113,11 @@ public partial class LoginViewModel : ObservableObject
             // ZAMAN ASIMLARI (09.10.2026): varsayilan 100 sn idi; baglanti kopunca her giris/cikis
             // istegi bariyerde 100 sn bekliyor, cevrimdisi yedege (BaglantiDurumu.AgHatasiSonrasiKontrolAsync)
             // gec dusuluyordu. Baglanti kurulamazsa 5 sn'de, yanit gelmezse 30 sn'de vazgecilir.
-            var httpClient = new HttpClient(new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(5) })
+            // (14.12.2026) KritikZamanAsimiHandler: giris/cikis akisi bariyer kararina kadar
+            // KritikIstekKapsami acar; o kapsamdaki istekler 30 sn degil ~8 sn bekler. Kapsam
+            // disindaki istekler (rapor, liste, yukleme) bu 30 sn'lik sinirla aynen calisir.
+            var httpClient = new HttpClient(new KritikZamanAsimiHandler(
+                new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(5) }))
             {
                 BaseAddress = new Uri("http://web.belsoft.com.tr:221/"),
                 Timeout = TimeSpan.FromSeconds(30)
@@ -301,6 +305,12 @@ public partial class LoginViewModel : ObservableObject
                     if (_baglanti.Mod != OfflineMod.Cevrimdisi)
                     {
                         await CihazKaydolAsync(bolgeId);
+
+                        // (14.12.2026) ASKIDA kalemler (girisin sunucu kimligi eksikti) yerel
+                        // eslemeyle tamamlanip yeni numarayla BEKLIYOR'a alinir; geri cekilmeli,
+                        // yalniz yerel SQLite (bkz. IslemKuyrugu.AskidakileriYenidenKuyrugaAl).
+                        // Ayri try: buradaki bir hata asagidaki asil senkronu (BEKLIYOR gonderimi) durdurmasin.
+                        try { _offlineKuyruk.AskidakileriYenidenKuyrugaAl(); } catch { }
 
                         if (_offlineKuyruk.BekleyenSayisi() > 0)
                         {

@@ -206,6 +206,129 @@ public sealed class IslemKuyrugu
         return kalemler.Count;
     }
 
+    /// <summary>ASKIDA bir kalem icin en fazla deneme/kontrol sayisi (sonra panelde elle cozulur).</summary>
+    private const int ASKIDA_AZAMI_DENEME = 8;
+
+    /// <summary>
+    /// ASKIDA KALEMLERI YENIDEN KUYRUGA ALMA (14.12.2026).
+    ///
+    /// Sunucu bir kalemi ASKIDA dondugunde (KAPALI_CIKIS / NOT / GIRIS_IPTAL icin girisin sunucu
+    /// kimligi o an bulunamadi) kalem bu cihazdan bir daha HIC gonderilmiyordu
+    /// (GonderilecekleriGetir yalniz BEKLIYOR okur); cikis kaydi sunucuda acik kaliyordu.
+    ///
+    /// SUNUCU IDEMPOTENCY'SI (K2) - AYNI NUMARAYLA TEKRAR GONDERMEK ISE YARAMAZ: sunucu ayni
+    /// ISLEM_NO'yu YENIDEN ISLEMEZ, kayitli ASKIDA sonucunu aynen doner. Bu yuzden kalem YENI bir
+    /// islem numarasiyla kopyalanir ve eksik olan girisin sunucu kimligi (EntryId) YEREL eslemeden
+    /// (GIRIS kaleminin TAMAM yanitindaki sunucu_entry_id) govdeye eklenir. Eski satir silinmez,
+    /// durumu 'YENILENDI' olur (K5). ASKIDA sonucunda sunucuda HICBIR yazim yapilmadigi icin yeni
+    /// numara mukerrer kayit uretmez; KAPALI_CIKIS ayrica "AlreadyExited" ile korunur.
+    ///
+    /// Esleme henuz yoksa gonderilmez (ayni sebeple yine ASKIDA donerdi, panelin "elle coz"
+    /// listesini doldururdu); yalnizca bir sonraki kontrol zamani ertelenir.
+    ///
+    /// GERI CEKILME: 5 dk, 10 dk, 20 dk ... en cok 6 saat; ASKIDA_AZAMI_DENEME'den sonra birakilir.
+    /// Yalniz yerel SQLite okur/yazar (ag yok); senkron dongusunden her turda guvenle cagrilabilir.
+    /// Doner: yeniden kuyruga alinan kalem sayisi.
+    /// </summary>
+    public int AskidakileriYenidenKuyrugaAl(int adet = 5)
+    {
+        var simdi = DateTime.Now;
+        var adaylar = new List<(string IslemNo, string Tur, string Plaka, string? Ygid, string Govde, int Deneme, DateTime Kapi)>();
+
+        using var con = _depo.YeniBaglanti();
+        using (var cmd = con.CreateCommand())
+        {
+            cmd.CommandText = @"SELECT islem_no, tur, plaka, yerel_giris_id, govde_json, COALESCE(deneme,0), son_deneme, sonraki_deneme
+                                 FROM islem_kuyrugu
+                                 WHERE durum='ASKIDA' AND tur IN ('KAPALI_CIKIS','NOT','GIRIS_IPTAL') AND COALESCE(deneme,0) < $azami
+                                 ORDER BY rowid ASC";
+            cmd.Parameters.AddWithValue("$azami", ASKIDA_AZAMI_DENEME);
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                int deneme = r.GetInt32(5);
+                // Bozuk/bos zaman damgasi kalemi kilitlemesin: okunamayan zaman "hemen uygun" sayilir.
+                DateTime? sonDeneme = !r.IsDBNull(6) && DateTime.TryParse(r.GetString(6), out var sd) ? sd : null;
+                DateTime? sonraki = !r.IsDBNull(7) && DateTime.TryParse(r.GetString(7), out var sn) ? sn : null;
+                var kapi = sonraki ?? sonDeneme?.Add(AskidaBekleme(deneme)) ?? simdi;
+                if (kapi > simdi) continue;
+
+                adaylar.Add((r.GetString(0), r.GetString(1), r.GetString(2), r.IsDBNull(3) ? null : r.GetString(3),
+                             r.GetString(4), deneme, kapi));
+                if (adaylar.Count >= adet) break;
+            }
+        }
+
+        int alinan = 0;
+        foreach (var a in adaylar)
+        {
+            try
+            {
+                // Govdede EntryId zaten varsa sunucu onu dogrudan kullanirdi; ASKIDA baska sebepten.
+                // Esleme yoksa ayni sebeple yine ASKIDA doner. Iki durumda da yalniz ertelenir.
+                var govde = System.Text.Json.Nodes.JsonNode.Parse(a.Govde) as System.Text.Json.Nodes.JsonObject;
+                bool entryIdVar = govde != null && govde.Any(p =>
+                    string.Equals(p.Key, "EntryId", StringComparison.OrdinalIgnoreCase) &&
+                    p.Value != null && p.Value.GetValueKind() == JsonValueKind.Number && p.Value.GetValue<long>() > 0);
+                long? sunucuEntryId = string.IsNullOrEmpty(a.Ygid) ? null : SunucuEntryIdBul(a.Ygid);
+
+                if (govde == null || entryIdVar || sunucuEntryId is not > 0)
+                {
+                    using var ert = con.CreateCommand();
+                    ert.CommandText = "UPDATE islem_kuyrugu SET deneme=COALESCE(deneme,0)+1, sonraki_deneme=$s WHERE islem_no=$n";
+                    ert.Parameters.AddWithValue("$s", simdi.Add(AskidaBekleme(a.Deneme + 1)).ToString("O"));
+                    ert.Parameters.AddWithValue("$n", a.IslemNo);
+                    ert.ExecuteNonQuery();
+                    continue;
+                }
+
+                foreach (var anahtar in govde.Where(p => string.Equals(p.Key, "EntryId", StringComparison.OrdinalIgnoreCase))
+                                             .Select(p => p.Key).ToList())
+                    govde.Remove(anahtar);
+                govde["EntryId"] = sunucuEntryId.Value;
+
+                var yeniNo = Guid.NewGuid().ToString("N");
+                using var tx = con.BeginTransaction();
+                using (var ekle = con.CreateCommand())
+                {
+                    ekle.Transaction = tx;
+                    ekle.CommandText = @"INSERT INTO islem_kuyrugu
+                        (islem_no, tur, plaka, yerel_giris_id, bagli_islem_no, olay_zamani, olay_zamani_duzeltilmis,
+                         kaynak, cihaz_id, kullanici_id, company_id, zone_id, govde_json, durum, deneme, son_hata, olusturma)
+                        SELECT $yeni, tur, plaka, yerel_giris_id, bagli_islem_no, olay_zamani, olay_zamani_duzeltilmis,
+                               kaynak, cihaz_id, kullanici_id, company_id, zone_id, $govde, 'BEKLIYOR', deneme, $not, $olz
+                        FROM islem_kuyrugu WHERE islem_no=$eski;
+                        UPDATE islem_kuyrugu SET durum='YENILENDI', tamamlanma=$olz,
+                               son_hata=COALESCE(son_hata,'') || $ek WHERE islem_no=$eski;
+                        UPDATE islem_kuyrugu SET bagli_islem_no=$yeni WHERE bagli_islem_no=$eski AND durum='BEKLIYOR';";
+                    ekle.Parameters.AddWithValue("$yeni", yeniNo);
+                    ekle.Parameters.AddWithValue("$eski", a.IslemNo);
+                    ekle.Parameters.AddWithValue("$govde", govde.ToJsonString());
+                    ekle.Parameters.AddWithValue("$not", $"ASKIDA yeniden: eski islem_no={a.IslemNo}, EntryId={sunucuEntryId.Value} yerel eslemeden eklendi");
+                    ekle.Parameters.AddWithValue("$ek", $" | yeniden kuyruga alindi: {yeniNo}");
+                    ekle.Parameters.AddWithValue("$olz", simdi.ToString("O"));
+                    ekle.ExecuteNonQuery();
+                }
+                tx.Commit();
+
+                alinan++;
+                _depo.OlayYaz("KUYRUK_ASKIDA_YENIDEN", $"{a.Tur} {a.Plaka} {a.IslemNo} -> {yeniNo} EntryId={sunucuEntryId.Value}");
+            }
+            catch (Exception ex)
+            {
+                _olayLogu?.Invoke("ASKIDA_YENIDEN_HATA", $"{a.IslemNo}: {ex.Message}");
+            }
+        }
+        return alinan;
+    }
+
+    /// <summary>ASKIDA geri cekilme suresi: 5 dk * 2^(n-1), en cok 6 saat.</summary>
+    private static TimeSpan AskidaBekleme(int deneme)
+    {
+        var dk = 5.0 * Math.Pow(2, Math.Max(0, deneme - 1));
+        return TimeSpan.FromMinutes(Math.Min(dk, 360));
+    }
+
     /// <summary>Açılışta çağrılır: GONDERILIYOR gibi ara durumda kalmış satır YOK (K6) — bu tasarımda
     /// zaten yalnız BEKLIYOR/TAMAM/RED durumları kullanıldığı için ek işlem gerekmez, yine de
     /// bütünlük için burada bırakıldı.</summary>

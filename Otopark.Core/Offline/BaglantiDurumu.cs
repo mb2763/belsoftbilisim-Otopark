@@ -113,6 +113,33 @@ public sealed class BaglantiDurumu
         return true;
     }
 
+    /// <summary>
+    /// ZORLA ÇEVRİMDIŞI (14.12.2026). Saha (Kayseri): "Sunucu bağlantısı koptuğunda exe plakayı
+    /// okuyor fakat bariyeri açmıyor."
+    ///
+    /// AgHatasiSonrasiKontrolAsync yalnizca .NET ag istisnasinda ve anlik nabiz da ulasamazsa
+    /// gecis yapiyordu. Sunucu AYAKTA ama ARIZALI iken (veritabani kopuk: /Saha/Nabiz imza
+    /// dogrulayamayip 401 doner; is uclari 500 / bos govde / Result = null doner) nabiz
+    /// "erisilebilir" sayildigi icin cevrimdisi HIC baslamiyor, bariyer kapali kaliyordu.
+    ///
+    /// Dashboard, bariyer kararindan ONCE sunucu arizasi gordugunde bunu cagirir: nabiz
+    /// BEKLENMEDEN cevrimdisina gecilir (arac ikinci bir zaman asimini beklemesin). Geri donus
+    /// her zamanki gibidir: 2 basarili nabiz -> Senkron, kuyruk bosalinca -> Cevrimici.
+    /// OfflineIzinli=false ise (K10) GECILMEZ. Doner: su an cevrimdisi/senkron mu.
+    /// </summary>
+    public bool ZorlaCevrimdisi(string kaynak)
+    {
+        if (Mod != OfflineMod.Cevrimici) return true;
+        if (!_offlineIzinli)
+        {
+            _olayLogu?.Invoke("UYARI", $"Sunucu arızası ({kaynak}) ama offlineIzinli=false; çevrimdışı moda GEÇİLMEDİ (K10).");
+            return false;
+        }
+
+        GecisYap(OfflineMod.Cevrimdisi, $"İş çağrısı sunucu arızası ({kaynak}); çevrimdışı moda zorla geçildi.");
+        return true;
+    }
+
     /// <summary>İstisna (ya da iç istisnası) bir AĞ hatası mı: zaman aşımı, bağlantı reddi, DNS.</summary>
     public static bool AgHatasiMi(Exception? ex)
     {

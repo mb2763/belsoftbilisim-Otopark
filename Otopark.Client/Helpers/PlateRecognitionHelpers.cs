@@ -158,7 +158,24 @@ namespace Otopark.Client.Helpers
 
         public DuplicateSuppressor(double suppressSeconds) { _suppressSeconds = suppressSeconds; }
 
+        /// <summary>
+        /// (14.12.2026) Plakanin kaydini siler: islem GECICI bir hatayla bittiyse (sunucu arizasi,
+        /// kuyruk dolu, yerel yazim hatasi) kamera ayni plakayi tekrar okuyunca yeniden denensin.
+        /// Kayit ShouldSuppress'te islem BASLARKEN yapilir (islem surerken ayni arac ikinci kez
+        /// kuyruga girmesin); kesin sonucta (bariyer acildi / gecerli ret) kayit oldugu gibi kalir.
+        /// </summary>
+        public void Unut(string plate)
+        {
+            lock (_lastSent) _lastSent.Remove(Normalize(plate));
+        }
+
         public bool ShouldSuppress(string plate, DateTime utcNow)
+        {
+            // (14.12.2026) Unut() arayuz is parcacigindan cagrilir; sozluk kilitle korunur.
+            lock (_lastSent) return ShouldSuppressKilitli(plate, utcNow);
+        }
+
+        private bool ShouldSuppressKilitli(string plate, DateTime utcNow)
         {
             // FIX 2 — Plaka normalize (büyük harf + bosluk yok) ki "38 JS 837"
             // ile "38JS837" ayni sayilsin.

@@ -335,8 +335,10 @@ public partial class VehicleParkApiService
     /// PARK_PAYMENTS satiri acar, PAYTR faturasi keser ve odeme tipi HGS ise
     /// gercek provizyon dener - ucu de kapali otoparkta MUKERRER olurdu.
     ///
-    /// Sunucuda uc yoksa (eski surum) ya da ag hatasi olursa NULL doner;
-    /// cagiran taraf eski uca duser ve cikis calismaya devam eder.
+    /// Sunucuda uc yoksa (eski surum) EndpointMissing doner; cagiran taraf eski uca
+    /// duser ve cikis calismaya devam eder.
+    /// (14.12.2026) Ag hatasi / zaman asimi artik EndpointMissing DEGIL, AgHatasi doner
+    /// (bkz. asagidaki catch); cagiran cikisi yerel kuyruga yazar.
     /// </summary>
     public async Task<ClosedParkExitCall> AddClosedParkExitAsync(ClosedParkExitRequest req)
     {
@@ -380,11 +382,16 @@ public partial class VehicleParkApiService
         }
         catch
         {
-            // AGA HIC ULASILAMADI: sunucu kapali ya da adres yanlis. Bu durumda
-            // cikis satiri YAZILMAMIS demektir (istek gitmedi), bu yuzden eski uca
-            // dusmek guvenlidir - eski uc da ayni sunucuya gidip ayni hatayi alir
-            // ve akis "cikis dogrulanamadi" ile durur.
-            return new ClosedParkExitCall { EndpointMissing = true };
+            // (14.12.2026) AG HATASI / ZAMAN ASIMI / COZUMLENEMEYEN YANIT.
+            // Onceden burada EndpointMissing donuluyordu ("istek gitmedi, eski uca dusmek
+            // guvenli"). Iki sorunu vardi:
+            //   - zaman asiminda istek sunucuya GITMIS ve cikis YAZILMIS olabilir; eski uca
+            //     dusmek mukerrer cikis + PARK_PAYMENTS uretirdi,
+            //   - eski uc da ayni hatayi alip istisna firlatiyor, bariyer ZATEN ACILMIS
+            //     aracin cikis kaydi hicbir yere yazilmadan kayboluyordu.
+            // Artik eski uca DUSULMEZ; cagiran cikisi KAPALI_CIKIS olarak yerel kuyruga yazar
+            // (sunucu cikis zaten varsa "AlreadyExited" ile TAMAM der, mukerrer olmaz).
+            return new ClosedParkExitCall { AgHatasi = true };
         }
     }
 
@@ -732,6 +739,12 @@ public sealed class ClosedParkExitCall
 {
     /// <summary>Uc sunucuda YOK (404/405). Yalnizca bu durumda ESKI uca dusulur.</summary>
     public bool EndpointMissing { get; set; }
+
+    /// <summary>
+    /// (14.12.2026) Sunucuya ulasilamadi / zaman asimi / yanit cozumlenemedi. Result null'dur;
+    /// cikis yazilmis OLABILIR. Eski uca dusulmez, cagiran cikisi yerel kuyruga yazar.
+    /// </summary>
+    public bool AgHatasi { get; set; }
 
     /// <summary>
     /// Sunucudan gelen sonuc. EndpointMissing = false iken null ise istek

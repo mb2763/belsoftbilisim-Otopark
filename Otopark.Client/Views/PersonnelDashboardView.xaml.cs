@@ -753,7 +753,16 @@ namespace Otopark.Client.Views
                             // SESSIZCE dusuruluyordu; giriste bunun bedeli daha agir
                             // (kayit yok -> borc yok -> arac bedava kaliyor).
                             Log($"[{side}] OTO-ONAY (kuyruklu) tetikleniyor: '{stable.Plate}'");
-                            await vm.GirisiSirayaAlAsync(stable.Plate, base64);
+                            bool kesinSonuc = await vm.GirisiSirayaAlAsync(stable.Plate, base64);
+
+                            // (14.12.2026) GECICI hata (sunucu arizasi + cevrimdisi kullanilamiyor,
+                            // kuyruk dolu, yerel yazim hatasi): plaka 120 sn bastirilmasin, arac
+                            // kapida beklerken bir sonraki okumada yeniden denensin.
+                            if (!kesinSonuc)
+                            {
+                                _entrySuppressor.Unut(stable.Plate);
+                                Log($"[{side}] GECICI HATA: '{stable.Plate}' tekrar denenecek (suppress kaldirildi)");
+                            }
                         }
                     }
                     else
@@ -775,8 +784,15 @@ namespace Otopark.Client.Views
                             // ARTIK: komut yerine kuyruklu metot cagriliyor; islem dusurulmuyor,
                             // sirasi gelince yapiliyor.
                             Log($"[{side}] OTO-ONAY (kuyruklu) tetikleniyor: '{stable.Plate}'");
-                            await vm.CikisiSirayaAlAsync(stable.Plate, savedSnapshots,
+                            bool kesinSonuc = await vm.CikisiSirayaAlAsync(stable.Plate, savedSnapshots,
                                                          vm.GetEntryImageForPlate(stable.Plate));
+
+                            // (14.12.2026) GECICI hata: plaka 120 sn bastirilmasin (bkz. giris).
+                            if (!kesinSonuc)
+                            {
+                                _exitSuppressor.Unut(stable.Plate);
+                                Log($"[{side}] GECICI HATA: '{stable.Plate}' tekrar denenecek (suppress kaldirildi)");
+                            }
                         }
                     }
                 });

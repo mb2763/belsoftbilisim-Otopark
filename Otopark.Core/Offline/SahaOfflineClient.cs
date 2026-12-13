@@ -88,10 +88,13 @@ public sealed class SahaOfflineClient
     public bool? SonOfflineIzinli { get; private set; }
 
     /// <summary>
-    /// Sunucu ERİŞİLEBİLİR mi? Sunucudan HERHANGİ bir HTTP yanıtı gelirse (401/404/500 dahil)
-    /// erişilebilirdir. Yalnızca AĞ hatası (zaman aşımı, bağlantı reddi, DNS) ya da servis/ağ
-    /// geçidi kapalı (502/503/504) "erişilemez" sayılır. Aksi halde cihaz kayıtlı değilken ya da
-    /// saat kaymasından imza reddedilince masaüstü sunucu ayaktayken çevrimdışına geçerdi.
+    /// Sunucu ERİŞİLEBİLİR mi? Sunucudan 4xx dahil bir HTTP yanıtı gelirse (401/404)
+    /// erişilebilirdir. AĞ hatası (zaman aşımı, bağlantı reddi, DNS) ya da HTTP 5xx
+    /// "erişilemez" sayılır. 4xx'in erişilebilir sayılması bilinçlidir: aksi halde cihaz kayıtlı
+    /// değilken ya da saat kaymasından imza reddedilince masaüstü sunucu ayaktayken çevrimdışına geçerdi.
+    /// (14.12.2026) Onceden yalniz 502/503/504 "erisilemez"di; 500 (uygulama/IIS arizasi,
+    /// ASP.NET Core modulu 500.3x) "erisilebilir" sayiliyor ve cevrimdisi HIC baslamiyordu.
+    /// Artik 500 ve uzeri hepsi erisilemez.
     /// </summary>
     public async Task<bool> ErisilebilirMiAsync(SahaNabizIstek nabizIstek, CancellationToken ct = default)
     {
@@ -102,7 +105,7 @@ public sealed class SahaOfflineClient
             using var resp = await _http.SendAsync(req, ct);
 
             var kod = (int)resp.StatusCode;
-            if (kod == 502 || kod == 503 || kod == 504) return false;
+            if (kod >= 500) return false;   // (14.12.2026) eskiden yalniz 502/503/504
 
             if (resp.IsSuccessStatusCode)
             {
