@@ -75,7 +75,14 @@
                                 <Border Background="#EFF6FF" CornerRadius="8" Padding="12,10" Margin="2,4"
                                         BorderBrush="#BFDBFE" BorderThickness="1">
                                     <StackPanel>
-                                        <TextBlock Text="{Binding Plate}" FontSize="24" FontWeight="Bold" Foreground="#1E3A8A"/>
+                                        <StackPanel Orientation="Horizontal">
+                                            <TextBlock Text="{Binding Plate}" FontSize="24" FontWeight="Bold" Foreground="#1E3A8A"/>
+                                            <!-- ABONE: aracin bu otoparkta gecerli aboneligi var (18.12.2026 saha talebi) -->
+                                            <Border Background="#7C3AED" CornerRadius="6" Padding="8,3" Margin="10,0,0,0"
+                                                    VerticalAlignment="Center" Visibility="{Binding AboneVisibility}">
+                                                <TextBlock Text="ABONE" FontSize="13" FontWeight="Bold" Foreground="White"/>
+                                            </Border>
+                                        </StackPanel>
                                         <TextBlock Text="{Binding CountdownText}" FontSize="15" FontWeight="Bold"
                                                    Foreground="{Binding CountdownBrush}"/>
                                         <TextBlock Text="{Binding IcerideText}"
@@ -111,7 +118,14 @@
                                             <ColumnDefinition Width="Auto"/>
                                         </Grid.ColumnDefinitions>
                                         <StackPanel>
-                                            <TextBlock Text="{Binding Plate}" FontSize="24" FontWeight="Bold" Foreground="#111827"/>
+                                            <StackPanel Orientation="Horizontal">
+                                                <TextBlock Text="{Binding Plate}" FontSize="24" FontWeight="Bold" Foreground="#111827"/>
+                                                <!-- ABONE: aracin bu otoparkta gecerli aboneligi var (18.12.2026 saha talebi) -->
+                                                <Border Background="#7C3AED" CornerRadius="6" Padding="8,3" Margin="10,0,0,0"
+                                                        VerticalAlignment="Center" Visibility="{Binding AboneVisibility}">
+                                                    <TextBlock Text="ABONE" FontSize="13" FontWeight="Bold" Foreground="White"/>
+                                                </Border>
+                                            </StackPanel>
                                             <!-- Ucretsiz sureden GERIYE sayim; sure dolunca otopark ucreti gosterilir. -->
                                             <TextBlock Text="{Binding CountdownText}" FontSize="16" FontWeight="Bold"
                                                        Foreground="{Binding CountdownBrush}"/>

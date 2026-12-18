@@ -655,6 +655,8 @@ public class WashEntryDto
     public int MinutesIn { get; set; }
     public long ZoneId { get; set; }
     public bool AlreadyWashed { get; set; }
+    /// <summary>Aracin bu otoparkta gecerli aboneligi var mi? (Eski sunucu gondermez: false.)</summary>
+    public bool IsSubscriber { get; set; }
 
     /// <summary>Tanimli ucretsiz (serbest) sure — dakika. WASH_SETTING'ten gelir.</summary>
     public int FreeMinutes { get; set; }

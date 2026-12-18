@@ -109,7 +109,9 @@ namespace Otopark.Wash
 
                 foreach (var e in list)
                 {
-                    if (e.EntryTime < genisSinir) continue;   // API eskiyse burada elenir
+                    // Fisli arac ELENMEZ (18.12.2026): sunucu fisli araclari en az tanimli ucretsiz sure
+                    // kadar geriye donuk gonderir; sure 8 saatin ustune cikarilsa da panelden dusmezler.
+                    if (e.EntryTime < genisSinir && !e.AlreadyWashed) continue;   // API eskiyse burada elenir
 
                     var satir = new WashRow
                     {
@@ -118,6 +120,7 @@ namespace Otopark.Wash
                         MinutesIn = e.MinutesIn,
                         EntryTime = e.EntryTime,
                         AlreadyWashed = e.AlreadyWashed,
+                        IsSubscriber = e.IsSubscriber,
                         FreeMinutes = e.FreeMinutes > 0 ? e.FreeMinutes : 120,
                         Fee = e.Fee
                     };
@@ -301,6 +304,10 @@ namespace Otopark.Wash
         public DateTime EntryTime { get; set; }
         public bool AlreadyWashed { get; set; }
 
+        /// <summary>Aracin bu otoparkta gecerli aboneligi var (kartta "ABONE" yazar).</summary>
+        public bool IsSubscriber { get; set; }
+        public Visibility AboneVisibility => IsSubscriber ? Visibility.Visible : Visibility.Collapsed;
+
         /// <summary>Tanimli ucretsiz sure (dk) — WASH_SETTING'ten gelir.</summary>
         public int FreeMinutes { get; set; }
         /// <summary>Sunucunun bildirdigi ucret (sure dolduysa dolu).</summary>
@@ -352,7 +359,7 @@ namespace Otopark.Wash
 
         /// <summary>Listede gosterilen sure/ucret metni.</summary>
         public string CountdownText => IsExpired
-            ? (Fee > 0 ? $"Süre doldu — Ücret: {Fee:0.##} ₺" : "Süre doldu — ücretli")
+            ? (Fee > 0 ? $"Süre doldu — Ücret: {Fee:0.##} ₺" : (IsSubscriber ? "Süre doldu — abone" : "Süre doldu — ücretli"))
             : $"Kalan: {(int)Remaining.TotalMinutes} dk {Remaining.Seconds:D2} sn";
 
         public Brush CountdownBrush => IsExpired
